@@ -92555,7 +92555,7 @@ uniform float nna${kind}Shadow[NUM_${kind.toUpperCase()}_LIGHTS];
 
   // ---------------- State, defaults and migration ----------------
   const envDefaults = () => ({
-    version: 2, quality: mobile ? 'balanced' : 'high',
+    version: 3, quality: mobile ? 'balanced' : 'high',
     weather: 'clear', weatherIntensity: 0.55, wind: 0.28, windDirection: 0,
     wetness: 0, wetnessManual: false, snowCover: 0, fogDensity: 0.012,
     autoDayCycle: false, cycleSpeed: 1,
@@ -92570,6 +92570,7 @@ uniform float nna${kind}Shadow[NUM_${kind.toUpperCase()}_LIGHTS];
       styles: { glass: 1, office: 0.9, prewar: 1, apartment: 1, mixeduse: 0.8, townhouse: 0.5, industrial: 0.3 },
       parks: 0.14
     },
+    sky: { viewportBackground: false, renderBackground: false, lighting: true, reflections: false, reflectionIntensity: 1, clouds: true, cloudCoverage: .38, cloudSpeed: .012, stars: true, moon: true },
     ui: { browserWidth: 0, inspectorWidth: 0, collapsed: {}, hideCommandBar: false, showPerf: true },
     presets: []
   });
@@ -92581,8 +92582,15 @@ uniform float nna${kind}Shadow[NUM_${kind.toUpperCase()}_LIGHTS];
       s.version = 2;
       s.city = d.city; s.ui = d.ui; s.snowCover = 0; s.fogDensity = d.fogDensity;
     }
+    if (s.version < 3) { // v2 -> v3: repair background hijack from the first v10.9 build, add sky controls
+      s.version = 3;
+      s.sky = { ...d.sky };
+      const w0 = project.world;
+      if (w0 && w0.backgroundSource === 'time') w0.backgroundSource = 'color';
+      if (project.viewport && project.viewport.display === 'rendered' && project.viewport.useSceneWorld) project.viewport.display = 'solid';
+    }
     for (const key of Object.keys(d)) if (s[key] === undefined) s[key] = d[key];
-    for (const key of ['terrain', 'buildings', 'vegetation', 'city', 'ui']) {
+    for (const key of ['terrain', 'buildings', 'vegetation', 'city', 'ui', 'sky']) {
       if (!s[key] || typeof s[key] !== 'object') s[key] = { ...d[key] };
       else for (const prop of Object.keys(d[key])) if (s[key][prop] === undefined) s[key][prop] = d[key][prop];
     }
@@ -92819,11 +92827,13 @@ uniform float nna${kind}Shadow[NUM_${kind.toUpperCase()}_LIGHTS];
   }
   function ensureEnvLighting(force = false) {
     const w = project.world; if (!w) return;
+    const s = envState();
+    if (s.sky && s.sky.lighting === false) return;
     const hasLights = sceneObjects().some(o => o.isLight && o.visible);
     if (!force && (hasLights || w.lightingSource === 'hdri' || w.lightingSource === 'time')) return;
+    // Lighting only: never touch backgroundSource, strength, exposure or viewport display.
+    if (w.lightingSource !== 'time' && w.lightingSource !== 'hdri') s.savedLighting = { lightingSource: w.lightingSource || 'none', dayCycle: !!w.dayCycle };
     w.lightingSource = 'time'; w.dayCycle = true; if (!Number.isFinite(Number(w.time))) w.time = 14;
-    w.backgroundSource = 'time'; w.strength = Math.max(Number(w.strength) || 1, 1.5); w.exposure = Math.max(Number(w.exposure) || 1, 1.05);
-    if (project.viewport) { project.viewport.display = 'rendered'; project.viewport.useSceneWorld = true; }
     try { updateEnvironment(); } catch (e) { }
   }
   function markEnvRoot(root, name, kind, settings) {
@@ -94828,6 +94838,7 @@ uniform float nna${kind}Shadow[NUM_${kind.toUpperCase()}_LIGHTS];
     envElapsed += dt;
     const envSettings = envState();
     if (envSettings.autoDayCycle && !playing && !rendering) { project.world.dayCycle = true; project.world.time = ((Number(project.world.time) || 14) + dt * (envSettings.cycleSpeed || 1) / 60) % 24; }
+    try { updateEnvSky(dt); } catch (e) { }
     updateGlobalWeather(dt); updateWetSurfaces(dt);
     for (const u of windUniforms) { u.kinEnvTime.value = envElapsed; u.kinEnvWind.value = envState().wind; }
     for (const root of world.children) {
@@ -94925,6 +94936,162 @@ uniform float nna${kind}Shadow[NUM_${kind.toUpperCase()}_LIGHTS];
       if (fullyBlocked) { o.visible = false; occlusionState.hidden.add(o); }
     }
   };
+
+  // === 10d2 \u00b7 procedural sky dome, day/night atmosphere, sky-driven lighting ===
+  // The dome is a camera-following BackSide mesh that ONLY acts as a background surface.
+  // It is never forced on: visible only while the user enables a sky background for the
+  // viewport or the final render. Lighting is applied through the existing sun/fill
+  // lights and can be disabled independently, so Kinesis backgrounds and scene lights
+  // are never overwritten by time-of-day changes.
+  const KIN_SKY_VERT = 'varying vec3 vDir; void main(){ vDir = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }';
+  const KIN_SKY_FRAG = [
+    'varying vec3 vDir;',
+    'uniform vec3 uSunDir, uZenith, uHorizon, uGroundFog;',
+    'uniform float uTime, uDay, uWarm, uNight, uClouds, uCoverage, uSpeed, uStars, uMoon;',
+    'float hash13(vec3 p){ p = fract(p * .3183099 + .1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }',
+    'float vnoise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);',
+    '  float a = hash13(vec3(i, 7.0)), b = hash13(vec3(i + vec2(1.0, 0.0), 7.0)), c = hash13(vec3(i + vec2(0.0, 1.0), 7.0)), d = hash13(vec3(i + 1.0, 7.0));',
+    '  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y); }',
+    'float fbm(vec2 p){ float v = 0.0, a = 0.5; for (int i = 0; i < 5; i++) { v += a * vnoise(p); p = p * 2.13 + vec2(11.3, 7.9); a *= 0.5; } return v; }',
+    'void main(){',
+    '  vec3 dir = normalize(vDir);',
+    '  float up = clamp(dir.y, -1.0, 1.0);',
+    '  float horizonT = pow(1.0 - clamp(up, 0.0, 1.0), 2.2);',
+    '  vec3 sky = mix(uZenith, uHorizon, horizonT);',
+    '  float sunVis = smoothstep(-0.12, 0.02, uSunDir.y);',
+    '  float sd = dot(dir, uSunDir);',
+    '  float disc = smoothstep(0.9993, 0.9997, sd);',
+    '  float glow = pow(max(sd, 0.0), 320.0) * 0.9 + pow(max(sd, 0.0), 24.0) * 0.28 + pow(max(sd, 0.0), 5.0) * 0.12 * uWarm;',
+    '  sky += vec3(1.0, 0.92, 0.78) * (disc * 3.2 + glow) * sunVis * (1.0 - uNight * 0.85);',
+    '  vec3 moonDir = normalize(vec3(-uSunDir.x, max(0.25, -uSunDir.y * 0.9 + 0.15), -uSunDir.z));',
+    '  float md = dot(dir, moonDir);',
+    '  float moonDisc = smoothstep(0.99962, 0.99985, md);',
+    '  float moonGlow = pow(max(md, 0.0), 160.0) * 0.35 + pow(max(md, 0.0), 18.0) * 0.06;',
+    '  sky += vec3(0.86, 0.9, 1.0) * (moonDisc * 1.6 + moonGlow) * uNight * uMoon;',
+    '  vec3 sp = floor(dir * 260.0);',
+    '  float star = step(0.9985, hash13(sp)) * uNight * uStars * smoothstep(0.0, 0.25, up);',
+    '  float tw = 0.55 + 0.45 * sin(uTime * 2.2 + hash13(sp + 1.0) * 40.0);',
+    '  sky += vec3(0.9, 0.93, 1.0) * star * tw;',
+    '  if (uClouds > 0.5 && up > 0.015) {',
+    '    vec2 cuv = dir.xz / (up + 0.18);',
+    '    float n = fbm(cuv * 0.85 + vec2(uTime * uSpeed, uTime * uSpeed * 0.6));',
+    '    float cov = smoothstep(0.82 - uCoverage * 0.72, 1.05 - uCoverage * 0.75, n);',
+    '    float fade = smoothstep(0.015, 0.16, up);',
+    '    vec3 cloudLit = mix(vec3(0.08, 0.09, 0.12), vec3(1.02, 0.99, 0.95), clamp(uDay * 0.92 + uWarm * 0.25, 0.0, 1.0));',
+    '    cloudLit = mix(cloudLit, vec3(1.0, 0.75, 0.5), uWarm * 0.35 * fade);',
+    '    sky = mix(sky, cloudLit, cov * fade * 0.88);',
+    '  }',
+    '  sky = mix(sky, uGroundFog, smoothstep(0.0, -0.08, up));',
+    '  gl_FragColor = vec4(sky, 1.0);',
+    '  #include <tonemapping_fragment>',
+    '  #include <colorspace_fragment>',
+    '}'
+  ].join('\n');
+  let kinSkyDome = null, kinSkyUniforms = null, kinSkyPmrem = null, kinSkyEnvScene = null, kinSkyEnvMesh = null, kinSkyEnvRT = null;
+  let kinSkyEnvBuiltAt = -1e9, kinSkyEnvDay = -1;
+  const kinSkyL = { day: 1, warm: 0, night: 0, elev: 1, angle: 0, zenith: new Color('#2c5c9e'), horizon: new Color('#a8bfd4'), groundFog: new Color('#616a70'), sunDir: new Vector3(0, 1, 0) };
+  const KIN_SKY_COLS = {
+    dayZenith: new Color('#25518f'), dayHorizon: new Color('#a9c0d6'), warmZenith: new Color('#33417f'),
+    warmHorizon: new Color('#fa9e52'), nightZenith: new Color('#03050e'), nightHorizon: new Color('#0d1119'),
+    dayGround: new Color('#5d6560'), nightGround: new Color('#0a0c0e')
+  };
+  function kinSkyTimeState() {
+    const w = project.world || {}, hour = ((Number(w.time) || 14) % 24 + 24) % 24;
+    const angle = (hour - 6) / 24 * Math.PI * 2, elev = Math.sin(angle);
+    const t1 = clamp((elev + .15) / .55, 0, 1), day = t1 * t1 * (3 - 2 * t1);
+    const t2 = clamp(Math.abs(elev) / .5, 0, 1), warm = 1 - (t2 * t2 * (3 - 2 * t2));
+    const night = 1 - day;
+    kinSkyL.angle = angle; kinSkyL.elev = elev; kinSkyL.day = day; kinSkyL.warm = warm; kinSkyL.night = night;
+    kinSkyL.sunDir.set(Math.cos(angle), elev, .4).normalize();
+    kinSkyL.zenith.copy(KIN_SKY_COLS.nightZenith).lerp(KIN_SKY_COLS.dayZenith, day).lerp(KIN_SKY_COLS.warmZenith, warm * .55);
+    kinSkyL.horizon.copy(KIN_SKY_COLS.nightHorizon).lerp(KIN_SKY_COLS.dayHorizon, day).lerp(KIN_SKY_COLS.warmHorizon, warm * .85);
+    kinSkyL.groundFog.copy(KIN_SKY_COLS.nightGround).lerp(KIN_SKY_COLS.dayGround, day);
+    return kinSkyL;
+  }
+  function ensureEnvSky() {
+    if (kinSkyDome || !scene) return;
+    kinSkyUniforms = {
+      uSunDir: { value: kinSkyL.sunDir }, uZenith: { value: kinSkyL.zenith }, uHorizon: { value: kinSkyL.horizon }, uGroundFog: { value: kinSkyL.groundFog },
+      uTime: { value: 0 }, uDay: { value: 1 }, uWarm: { value: 0 }, uNight: { value: 0 },
+      uClouds: { value: 1 }, uCoverage: { value: .38 }, uSpeed: { value: .012 }, uStars: { value: 1 }, uMoon: { value: 1 }
+    };
+    const mat = new ShaderMaterial({ vertexShader: KIN_SKY_VERT, fragmentShader: KIN_SKY_FRAG, uniforms: kinSkyUniforms, side: BackSide, depthWrite: false, depthTest: false, fog: false });
+    kinSkyDome = new Mesh(new SphereGeometry(300, 48, 24), mat);
+    kinSkyDome.name = 'Environment Sky';
+    kinSkyDome.userData.noOcclusion = true; kinSkyDome.userData.kinSkyDome = true;
+    kinSkyDome.raycast = () => { }; kinSkyDome.frustumCulled = false; kinSkyDome.renderOrder = -1000;
+    scene.add(kinSkyDome);
+  }
+  function updateEnvSky(dt) {
+    const sky = envState().sky; if (!sky) return;
+    ensureEnvSky();
+    const L = kinSkyTimeState();
+    currentCamera().getWorldPosition(kinSkyDome.position);
+    kinSkyUniforms.uTime.value += dt;
+    kinSkyUniforms.uDay.value = L.day; kinSkyUniforms.uWarm.value = L.warm; kinSkyUniforms.uNight.value = L.night;
+    kinSkyUniforms.uClouds.value = sky.clouds === false ? 0 : 1;
+    kinSkyUniforms.uCoverage.value = clamp(sky.cloudCoverage ?? .38, 0, 1);
+    kinSkyUniforms.uSpeed.value = clamp(sky.cloudSpeed ?? .012, 0, .08);
+    kinSkyUniforms.uStars.value = sky.stars === false ? 0 : 1;
+    kinSkyUniforms.uMoon.value = sky.moon === false ? 0 : 1;
+  }
+  function ensureSkyEnvMap(L) {
+    if (!renderer) return null;
+    if (!kinSkyPmrem) { try { kinSkyPmrem = new PMREMGenerator(renderer); } catch (e) { return null; } }
+    const now = performance.now();
+    if (!kinSkyEnvRT || now - kinSkyEnvBuiltAt > 3000 || Math.abs(L.day - kinSkyEnvDay) > .04) {
+      if (!kinSkyEnvScene) {
+        kinSkyEnvScene = new (scene.constructor)();
+        kinSkyEnvMesh = new Mesh(kinSkyDome.geometry, kinSkyDome.material);
+        kinSkyEnvScene.add(kinSkyEnvMesh);
+      }
+      const rt = kinSkyPmrem.fromScene(kinSkyEnvScene, 0, 1, 900);
+      if (kinSkyEnvRT) kinSkyEnvRT.dispose();
+      kinSkyEnvRT = rt; kinSkyEnvBuiltAt = now; kinSkyEnvDay = L.day;
+    }
+    return kinSkyEnvRT ? kinSkyEnvRT.texture : null;
+  }
+  function applyEnvSkyLighting() {
+    const s = envState(), sky = s.sky, w = project.world; if (!sky || !w || !kinSkyDome) return;
+    const timeLit = !!(w.dayCycle || w.lightingSource === 'time');
+    const L = kinSkyTimeState();
+    if (timeLit && sky.lighting !== false) {
+      const cloudDim = sky.clouds === false ? 1 : 1 - clamp(sky.cloudCoverage ?? .38, 0, 1) * .18;
+      fill.color.copy(L.horizon).lerp(L.zenith, .45);
+      fill.intensity = (0.045 + L.day * .5 + L.night * .02) * (w.strength || 1) * cloudDim;
+      if (fill.groundColor) fill.groundColor.copy(KIN_SKY_COLS.nightGround).lerp(KIN_SKY_COLS.dayGround, L.day);
+      if (L.night > .5) { // moonlight approximation from the anti-solar direction
+        sun.position.set(-Math.cos(L.angle) * 10, Math.max(2.5, -L.elev * 12), -4);
+        sun.intensity = Math.max(sun.intensity, .18 * (w.strength || 1));
+        sun.color.lerp(new Color('#aebadd'), .8);
+      }
+      if (sky.reflections) {
+        const envMap = ensureSkyEnvMap(L);
+        if (envMap) { scene.environment = envMap; scene.environmentIntensity = (w.strength || 1) * .45 * clamp(sky.reflectionIntensity ?? 1, 0, 2); }
+      }
+    }
+    kinSkyDome.visible = rendering ? !!sky.renderBackground
+      : (!!sky.viewportBackground || (project.viewport?.display === 'rendered' && !!sky.renderBackground));
+  }
+  function setEnvLightingEnabled(on) {
+    const s = envState(), w = project.world; if (!w) return;
+    pushHistory();
+    if (on) {
+      s.sky.lighting = true;
+      if (w.lightingSource !== 'time' && w.lightingSource !== 'hdri') s.savedLighting = { lightingSource: w.lightingSource || 'none', dayCycle: !!w.dayCycle };
+      w.lightingSource = 'time'; w.dayCycle = true;
+      if (!Number.isFinite(Number(w.time))) w.time = 14;
+    } else {
+      s.sky.lighting = false;
+      const saved = s.savedLighting || { lightingSource: 'none', dayCycle: false };
+      w.lightingSource = saved.lightingSource || 'none'; w.dayCycle = !!saved.dayCycle;
+      if (kinSkyDome) kinSkyDome.visible = false;
+      scene.environment = null;
+      notify('Environment lighting disabled \u00b7 original lighting restored');
+    }
+    envNightState = null;
+    updateEnvironment(); changed(false); draw(); renderEnvironmentInspector();
+  }
   // === 10e · environment studio UI, presets, workspace glue ===
   const nativeChanged109 = changed;
   changed = (...args) => { if (typeof occlusionState !== 'undefined') occlusionState.signature = ''; return nativeChanged109(...args); };
@@ -95106,10 +95273,24 @@ uniform float nna${kind}Shadow[NUM_${kind.toUpperCase()}_LIGHTS];
     for (const [kind, label] of kinds) envMenuItem(drop, label, () => applyEnvironmentMaterial(kind), close);
   }
   function buildLightingMenu(drop, close) {
+    drop.append(el('div', 'kin-env-menu-heading', 'TIME OF DAY'));
     envMenuItem(drop, 'Noon light', () => { pushHistory(); project.world.dayCycle = true; project.world.time = 12.5; envNightState = null; updateEnvironment(); changed(false); draw(); }, close);
     envMenuItem(drop, 'Golden hour', () => { pushHistory(); project.world.dayCycle = true; project.world.time = 17.8; envNightState = null; updateEnvironment(); changed(false); draw(); }, close);
     envMenuItem(drop, 'City at night', () => { pushHistory(); project.world.dayCycle = true; project.world.time = 21.5; envNightState = null; updateEnvironment(); changed(false); draw(); }, close);
     envMenuItem(drop, 'Dawn', () => { pushHistory(); project.world.dayCycle = true; project.world.time = 6.2; envNightState = null; updateEnvironment(); changed(false); draw(); }, close);
+    drop.append(el('div', 'kin-env-menu-heading', 'LIGHTING & BACKGROUND'));
+    const skyToggles = [
+      ['Environment lighting (sky + sun)', 'lighting', v => setEnvLightingEnabled(v)],
+      ['Sky background in viewport', 'viewportBackground', v => { envState().sky.viewportBackground = v; changed(false); draw(); }],
+      ['Sky background in final render', 'renderBackground', v => { envState().sky.renderBackground = v; changed(false); draw(); }],
+      ['Sky reflections on materials', 'reflections', v => { envState().sky.reflections = v; changed(false); draw(); }]
+    ];
+    for (const [label, key, apply] of skyToggles) {
+      const on = key === 'lighting' ? envState().sky.lighting !== false : !!envState().sky[key];
+      envMenuItem(drop, (on ? '\u25c9 ' : '\u25cb ') + label, () => { apply(key === 'lighting' ? !(envState().sky.lighting !== false) : !envState().sky[key]); updateEnvBrowser(); }, close);
+    }
+    envMenuItem(drop, 'Ambient occlusion', () => { pushHistory(); project.world.aoEnabled = !project.world.aoEnabled; updateEnvironment(); changed(false); draw(); }, close);
+    drop.append(el('div', 'kin-env-menu-heading', 'MORE'));
     envMenuItem(drop, 'Lighting & atmosphere settings', () => { selectObject(null); renderEnvironmentInspector(); }, close);
   }
   function buildViewMenu(drop, close) {
@@ -95343,6 +95524,27 @@ uniform float nna${kind}Shadow[NUM_${kind.toUpperCase()}_LIGHTS];
     param('Time of day', 'world', 'time', 0, 24, .05, { default: 14, unit: 'h' }, body);
     param('Environment strength', 'world', 'strength', 0, 3, .01, { default: 1 }, body);
     param('Exposure', 'world', 'exposure', .1, 2, .01, { default: 1 }, body);
+    section('Sky and output');
+    body.append(el('p', 'mini-note', 'Lighting and backgrounds are independent. Backgrounds stay off until enabled, and time of day never overwrites the Kinesis viewport or render background.'));
+    toggle('Environment lighting (sky + sun)', s.sky.lighting !== false, v => setEnvLightingEnabled(v), body);
+    toggle('Sky background in viewport', !!s.sky.viewportBackground, v => { s.sky.viewportBackground = v; changed(false); draw(); }, body);
+    toggle('Sky background in final render', !!s.sky.renderBackground, v => { s.sky.renderBackground = v; changed(false); draw(); }, body);
+    toggle('Sky reflections on materials', !!s.sky.reflections, v => { s.sky.reflections = v; changed(false); draw(); }, body);
+    if (s.sky.reflections) control('Reflection intensity', 'range', s.sky.reflectionIntensity ?? 1, { min: 0, max: 2, step: .01 }, v => { s.sky.reflectionIntensity = v; changed(false); });
+    toggle('Clouds', s.sky.clouds !== false, v => { s.sky.clouds = v; changed(false); }, body);
+    if (s.sky.clouds !== false) {
+      control('Cloud coverage', 'range', s.sky.cloudCoverage ?? .38, { min: 0, max: 1, step: .01 }, v => { s.sky.cloudCoverage = v; changed(false); });
+      control('Cloud drift speed', 'range', s.sky.cloudSpeed ?? .012, { min: 0, max: .08, step: .001 }, v => { s.sky.cloudSpeed = v; changed(false); });
+    }
+    toggle('Stars', s.sky.stars !== false, v => { s.sky.stars = v; changed(false); }, body);
+    toggle('Moon', s.sky.moon !== false, v => { s.sky.moon = v; changed(false); }, body);
+    section('Contact shadows and occlusion');
+    toggle('Ambient occlusion', !!project.world.aoEnabled, v => { project.world.aoEnabled = v; updateEnvironment(); changed(false); }, body);
+    if (project.world.aoEnabled) {
+      param('AO opacity', 'world', 'aoOpacity', 0, 1, .01, { default: .65 }, body);
+      param('AO radius', 'world', 'aoRadius', 1, 24, .1, { default: 8 }, body);
+      param('AO softness', 'world', 'aoSoftness', 0, 12, .1, { default: 2 }, body);
+    }
     section('Weather and surfaces');
     control('Global weather', 'select', s.weather, [['clear','Clear'],['cloudy','Cloudy'],['overcast','Overcast'],['fog','Fog'],['rain','Rain'],['storm','Storm'],['snow','Snow'],['dust','Dust']], v => setGlobalWeather(v));
     param('Weather intensity', 'project', 'environmentStudio.weatherIntensity', 0, 1, .01, { default: .55 }, body);
@@ -95709,6 +95911,18 @@ body.kin-env-collapsed-browser #scenePanel{display:none}
 body.kin-env-collapsed-inspector #properties{display:none}
 @media (max-width:980px){.kin-env-cmdbar{top:5px;left:5px;gap:2px;padding:3px}.kin-env-cmdbar>div>button{min-width:40px;padding:4px 7px;font-size:10.5px}.kin-env-dropdown{max-height:60vh}}
 @media (max-width:760px){.kin-env-cmdbar{flex-wrap:nowrap;overflow-x:auto;overflow-y:visible;-webkit-overflow-scrolling:touch;padding-bottom:6px}.kin-env-dropdown{position:fixed;top:auto;left:8px!important;right:8px!important;max-width:none;width:auto}}
+.kin-environment-workspace #viewportLabel{top:calc(var(--kin-envbar-h,44px) + 12px)}
+.kin-environment-workspace .toolrail{top:calc(var(--kin-envbar-h,44px) + 34px)}
+.kin-environment-workspace #propertyBody{overflow-x:hidden}
+.kin-environment-workspace #propertyBody .row>label{flex:0 1 auto;min-width:0;max-width:54%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.kin-environment-workspace #propertyBody .row select,.kin-environment-workspace #propertyBody .row input:not([type=range]):not([type=checkbox]):not([type=color]){min-width:0;max-width:56%}
+.kin-environment-workspace #propertyBody .row input[type=color]{min-width:34px;width:34px;padding:0}
+.kin-env-range{flex:1 1 110px;min-width:96px}
+.kin-env-num{width:54px;flex:0 0 54px;min-width:0}
+.kin-env-action{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.kin-environment-workspace #propertyBody .param{min-width:0;max-width:100%}
+.kin-environment-workspace #propertyBody .param-row{max-width:100%}
+@media (max-width:560px){.kin-environment-workspace #propertyBody .row{flex-wrap:wrap}.kin-environment-workspace #propertyBody .row>label{max-width:100%;flex-basis:100%}.kin-environment-workspace #propertyBody .row>input,.kin-environment-workspace #propertyBody .kin-env-range,.kin-environment-workspace #propertyBody .row select{flex:1 1 100%;max-width:100%}}
 `;
     const style = document.createElement('style'); style.id = 'kinEnvStyles109'; style.textContent = css; document.head.append(style);
   }
@@ -95773,6 +95987,7 @@ body.kin-env-collapsed-inspector #properties{display:none}
     const baseUpdateEnvironment = updateEnvironment;
     updateEnvironment = (...args) => {
       const result = baseUpdateEnvironment(...args);
+      try { applyEnvSkyLighting(); } catch (e) { }
       const st = envState(), weather = st.weather, intensity = st.weatherIntensity;
       if (weather === 'fog' || weather === 'overcast' || weather === 'storm' || weather === 'cloudy') {
         const density = weather === 'fog' ? .014 + intensity * .05 + st.fogDensity * .01 : weather === 'storm' ? .006 + intensity * .018 : weather === 'overcast' ? .004 + intensity * .008 : .003;
@@ -95794,7 +96009,8 @@ body.kin-env-collapsed-inspector #properties{display:none}
   window.kinEnvironmentV109 = {
     version: '10.9', envState, createCity, createBuildings, createTerrain, createVegetation, createWater,
     addSingleBuilding, addSingleTree, createEffectVolume, setGlobalWeather, applyQualityProfile,
-    applyEnvironmentMaterial, createEnvPreset, rebuildGlobalWeather, updateEnvBrowser
+    applyEnvironmentMaterial, createEnvPreset, rebuildGlobalWeather, updateEnvBrowser,
+    setEnvLightingEnabled, applyEnvSkyLighting, updateEnvSky
   };
   console.info('Kinesis v10.9 environment workspace initialized');
 })();
